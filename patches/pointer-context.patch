@@ -1,0 +1,187 @@
+--- a/src/backends/meta-backend.c
++++ b/src/backends/meta-backend.c
+@@ -117,6 +117,7 @@
+   KEYMAP_CHANGED,
+   KEYMAP_LAYOUT_GROUP_CHANGED,
+   LAST_DEVICE_CHANGED,
++  POINTER_CONSTRAINT_CHANGED,
+   LID_IS_CLOSED_CHANGED,
+   GPU_ADDED,
+   PREPARE_SHUTDOWN,
+@@ -848,6 +849,11 @@
+                         G_PARAM_READABLE |
+                         G_PARAM_STATIC_STRINGS);
+   g_object_class_install_properties (object_class, N_PROPS, obj_props);
++
++  signals[POINTER_CONSTRAINT_CHANGED] =
++    g_signal_new ("pointer-constraint-changed",
++                  G_TYPE_FROM_CLASS (object_class), G_SIGNAL_RUN_LAST,
++                  0, NULL, NULL, NULL, G_TYPE_NONE, 0);
+ 
+   signals[KEYMAP_CHANGED] =
+     g_signal_new ("keymap-changed",
+@@ -1850,8 +1856,20 @@
+ {
+   MetaBackendPrivate *priv = meta_backend_get_instance_private (backend);
+ 
++  gboolean changed = !!priv->client_pointer_constraint != !!constraint;
++
+   META_BACKEND_GET_CLASS (backend)->set_pointer_constraint (backend, constraint);
+   g_set_object (&priv->client_pointer_constraint, constraint);
++  if (changed)
++    g_signal_emit (backend, signals[POINTER_CONSTRAINT_CHANGED], 0);
++}
++
++gboolean
++meta_backend_is_pointer_constrained (MetaBackend *backend)
++{
++  MetaBackendPrivate *priv = meta_backend_get_instance_private (backend);
++
++  return priv->client_pointer_constraint != NULL;
+ }
+ 
+ ClutterContext *
+--- a/src/backends/meta-backend-private.h
++++ b/src/backends/meta-backend-private.h
+@@ -182,6 +182,8 @@
+ void meta_backend_set_client_pointer_constraint (MetaBackend *backend,
+                                                  MetaPointerConstraint *constraint);
+ 
++gboolean meta_backend_is_pointer_constrained (MetaBackend *backend);
++
+ void meta_backend_monitors_changed (MetaBackend *backend);
+ 
+ gboolean meta_backend_is_stage_views_scaled (MetaBackend *backend);
+--- a/src/backends/meta-monitor-manager.c
++++ b/src/backends/meta-monitor-manager.c
+@@ -49,6 +49,7 @@
+ #include "backends/meta-backend-private.h"
+ #include "backends/meta-color-manager-private.h"
+ #include "backends/meta-crtc.h"
++#include "meta/meta-cursor-tracker.h"
+ #include "backends/meta-logical-monitor-private.h"
+ #include "backends/meta-monitor-private.h"
+ #include "backends/meta-monitor-config-manager.h"
+@@ -3384,9 +3385,76 @@
+   return G_DBUS_METHOD_INVOCATION_HANDLED;
+ }
+ 
++/* Report the slowest physical output in a mirrored logical monitor. */
++static void
++get_pointer_context (MetaMonitorManager *manager,
++                     double             *refresh,
++                     gboolean           *captured)
++{
++  MetaLogicalMonitor *logical;
++  GList *l;
++
++  *refresh = 0.0;
++  *captured = meta_backend_is_pointer_constrained (manager->backend);
++  logical = meta_backend_get_current_logical_monitor (manager->backend);
++  if (!logical)
++    return;
++
++  for (l = logical->monitors; l; l = l->next)
++    {
++      MetaMonitorMode *mode = meta_monitor_get_current_mode (l->data);
++      double rate;
++
++      if (!mode)
++        {
++          *refresh = 0.0;
++          return;
++        }
++      rate = meta_monitor_mode_get_refresh_rate (mode);
++      *refresh = *refresh == 0.0 ? rate : MIN (*refresh, rate);
++    }
++}
++
++static void
++pointer_context_changed (GObject            *source,
++                         MetaMonitorManager *manager)
++{
++  double refresh;
++  gboolean captured;
++
++  get_pointer_context (manager, &refresh, &captured);
++  if (manager->pointer_context_known &&
++      fabs (refresh - manager->pointer_context_refresh) < 0.01 &&
++      captured == manager->pointer_context_captured)
++    return;
++
++  manager->pointer_context_known = TRUE;
++  manager->pointer_context_refresh = refresh;
++  manager->pointer_context_captured = captured;
++  meta_dbus_display_config_emit_pointer_context_changed (manager->display_config,
++                                                         refresh, captured);
++}
++
++static gboolean
++meta_monitor_manager_handle_get_pointer_context (MetaDBusDisplayConfig  *skeleton,
++                                                 GDBusMethodInvocation *invocation,
++                                                 MetaMonitorManager    *manager)
++{
++  double refresh;
++  gboolean captured;
++
++  get_pointer_context (manager, &refresh, &captured);
++  meta_dbus_display_config_complete_get_pointer_context (skeleton, invocation,
++                                                         refresh, captured);
++  return G_DBUS_METHOD_INVOCATION_HANDLED;
++}
++
+ static void
+ monitor_manager_setup_dbus_config_handlers (MetaMonitorManager *manager)
+ {
++  g_signal_connect_object (manager->display_config, "handle-get-pointer-context",
++                           G_CALLBACK (meta_monitor_manager_handle_get_pointer_context),
++                           manager, G_CONNECT_DEFAULT);
+   g_signal_connect_object (manager->display_config, "handle-get-resources",
+                            G_CALLBACK (meta_monitor_manager_handle_get_resources),
+                            manager, G_CONNECT_DEFAULT);
+@@ -3420,6 +3488,12 @@
+ {
+   MetaMonitorManager *manager = user_data;
+ 
++  g_signal_connect_object (manager->backend, "pointer-constraint-changed",
++                           G_CALLBACK (pointer_context_changed), manager, 0);
++  g_signal_connect_object (meta_backend_get_cursor_tracker (manager->backend),
++                           "position-invalidated",
++                           G_CALLBACK (pointer_context_changed), manager, 0);
++
+   g_dbus_interface_skeleton_export (G_DBUS_INTERFACE_SKELETON (manager->display_config),
+                                     connection,
+                                     "/org/gnome/Mutter/DisplayConfig",
+--- a/src/backends/meta-monitor-manager-private.h
++++ b/src/backends/meta-monitor-manager-private.h
+@@ -145,6 +145,10 @@
+ 
+   GList *logical_monitors;
+   MetaLogicalMonitor *primary_logical_monitor;
++
++  double pointer_context_refresh;
++  gboolean pointer_context_captured;
++  gboolean pointer_context_known;
+ 
+   guint dbus_name_id;
+   guint restore_config_id;
+--- a/data/dbus-interfaces/org.gnome.Mutter.DisplayConfig.xml
++++ b/data/dbus-interfaces/org.gnome.Mutter.DisplayConfig.xml
+@@ -343,6 +343,17 @@
+ 	changes.
+ 	The client should then call GetResources() to read the new layout.
+     -->
++    <!-- Read-only desktop resampling context. No pointer coordinates exposed.
++         Captured includes active client pointer locks and confinement. -->
++    <method name="GetPointerContext">
++      <arg name="refresh_rate" direction="out" type="d" />
++      <arg name="captured" direction="out" type="b" />
++    </method>
++    <signal name="PointerContextChanged">
++      <arg name="refresh_rate" type="d" />
++      <arg name="captured" type="b" />
++    </signal>
++
+     <signal name="MonitorsChanged" />
+ 
+     <!--

@@ -171,3 +171,27 @@ ratios. Extreme P3 primary conversion through Mutter's existing sRGB blend
 buffer is outside this brightness fix; it is not asserted to match a direct
 color conversion. An isolated GNOME Shell fixture additionally compares a
 real Gnosis P3-only page, its clipped bottom, and an independent sRGB white.
+
+
+## Read-only pointer context for desktop interpolation
+
+`org.gnome.Mutter.DisplayConfig.GetPointerContext()` returns `(double refresh,
+boolean captured)`. Refresh is the slowest active physical output under the
+pointer (including mirrored outputs); zero means unknown. Captured follows
+Mutter's active client pointer constraint, including Wayland locks/confinement
+used for relative mouse input. It does not infer capture from app names or
+fullscreen state. No coordinates or window identity are exposed.
+
+`PointerContextChanged` reports monitor-rate or constraint transitions; repeated
+motion within the same monitor emits no redundant D-Bus signal. Consumers must
+bypass buffering when support/state is unavailable. Restarting a compositor is
+not required for ordinary transitions, but installing this Mutter update needs
+one GNOME relog to load its new implementation.
+
+The `pointer-context-test.nix` fixture uses a private D-Bus session and headless
+240Hz/120Hz monitors. It verifies both refresh rates and a real native Wayland
+pointer lock/release, including notifications. Before injecting any virtual
+input, it verifies the RemoteDesktop owner PID equals the compositor it just
+launched. All test HOME/XDG directories are temporary. Tested with Mutter50.4,
+GLib2.88.3 and Wayland1.25.0; this is protocol validation rather than acceptance
+of a human game or physical monitor.
