@@ -1,0 +1,517 @@
+--- a/src/tests/clutter/conform/color-state-transform.c
++++ b/src/tests/clutter/conform/color-state-transform.c
+@@ -905,7 +905,464 @@
+     test_shader_transform (&test_cases[i]);
+ }
+ 
++static void
++zenos_do_transform (ClutterColorState *source, ClutterColorState *target, float *data, int n)
++{
++  ClutterContext *context = clutter_color_state_get_context (source);
++  ClutterColorTransform *transform = clutter_color_transform_from_color_states (context, source, target, CLUTTER_COLOR_STATE_TRANSFORM_OPAQUE);
++  ClutterColorPipeline *pipeline = clutter_color_transform_get_pipeline (transform);
++  for (int i = 0; i < n; i++, data += 3)
++    {
++      float rgba[4] = {data[0], data[1], data[2], 1};
++      clutter_color_pipeline_do_transform (pipeline, rgba, 1);
++      for (int c = 0; c < 3; c++) data[c] = rgba[c];
++    }
++}
++static gboolean
++zenos_needs_mapping (ClutterColorState *source, ClutterColorState *target)
++{
++  ClutterColorTransform *transform = clutter_color_transform_from_color_states (clutter_color_state_get_context (source), source, target, CLUTTER_COLOR_STATE_TRANSFORM_OPAQUE);
++  return clutter_color_pipeline_get_ops (clutter_color_transform_get_pipeline (transform)) != NULL;
++}
++
++static void
++color_state_transform_sdr_correction (void)
++{
++  ClutterContext *context = clutter_test_get_context ();
++  ClutterActor *stage = clutter_test_get_stage ();
++  ClutterStageView *view = get_stage_view (stage);
++  g_autoptr (ClutterColorState) source =
++    clutter_color_state_params_new (context, CLUTTER_COLORSPACE_SRGB,
++                                    CLUTTER_TRANSFER_FUNCTION_GAMMA22);
++  GList *actors = create_actors (stage);
++  const float curves[] = { 1.0f, 1.25f, 1.5f, 1.0f };
++
++  actors_set_color_state (actors, source);
++  for (unsigned int i = 0; i < G_N_ELEMENTS (curves); i++)
++    {
++      g_autoptr (ClutterColorState) target =
++        clutter_color_state_params_new (context, CLUTTER_COLORSPACE_BT2020,
++                                        CLUTTER_TRANSFER_FUNCTION_PQ);
++      clutter_color_state_params_set_sdr_correction (target, curves[i], 1.2f);
++      stage_view_set_color_state (view, target);
++      clutter_actor_queue_redraw (stage);
++      wait_for_paint (stage);
++      validate_transform (stage, source, clutter_stage_view_get_color_state (view), target);
++    }
++  g_list_free_full (actors, (GDestroyNotify) clutter_actor_destroy);
++}
++
++static void
++check_correction_hdr_bypass (int advanced)
++{
++  ClutterContext *context = clutter_test_get_context ();
++  float reference = advanced == 3 ? 101.5f : 203.0f;
++  g_autoptr (ClutterColorState) plain =
++    clutter_color_state_params_new_full (context, CLUTTER_COLORSPACE_BT2020,
++                                         CLUTTER_TRANSFER_FUNCTION_PQ, NULL, -1.0f,
++                                         .005f, 10000, reference, 10000);
++  g_autoptr (ClutterColorState) corrected =
++    clutter_color_state_params_new_full (context, CLUTTER_COLORSPACE_BT2020,
++                                         CLUTTER_TRANSFER_FUNCTION_PQ, NULL, -1.0f,
++                                         .005f, 10000, reference, 10000);
++  g_autoptr (ClutterColorState) blend = NULL;
++  g_autoptr (ClutterColorState) plain_blend = NULL;
++  g_autoptr (ClutterColorState) sdr =
++    clutter_color_state_params_new (context, CLUTTER_COLORSPACE_SRGB,
++                                    CLUTTER_TRANSFER_FUNCTION_GAMMA22);
++  float gray[] = { 0.5f, 0.5f, 0.5f };
++  float neutral_gray[] = { 0.5f, 0.5f, 0.5f };
++
++  const float saved_profile[10] = { 0, 1.1f, .95f, 1.05f, .02f, 1, 1, 1, 204.44f, -1 };
++  if (advanced)
++    clutter_color_state_params_set_sdr_grading (corrected, saved_profile);
++  else
++    clutter_color_state_params_set_sdr_correction (corrected, 1.4f, 1.3f);
++  if (advanced >= 2)
++    {
++      float mixer[18];
++      for (int i = 0; i < 18; i++) mixer[i] = i % 3 == 1 ? 1.3f : i % 3 == 0 ? 12 : .1f;
++      clutter_color_state_params_set_sdr_mixer (corrected, mixer);
++    }
++  if (advanced == 4)
++    clutter_color_state_params_set_sdr_white (corrected, 37);
++  g_assert_false (clutter_color_state_equals (plain, corrected));
++  /* Correction alone must not disqualify otherwise identical HDR scanout. */
++  g_assert_false (zenos_needs_mapping (plain, corrected));
++  blend = clutter_color_state_get_blending (corrected, FALSE);
++  plain_blend = clutter_color_state_get_blending (plain, FALSE);
++  for (unsigned int i = 0; i < G_N_ELEMENTS (test_colors); i++)
++    {
++      float reference[] = { test_colors[i].r, test_colors[i].g, test_colors[i].b };
++      float direct[] = { reference[0], reference[1], reference[2] };
++      float via_blend[] = { reference[0], reference[1], reference[2] };
++      float reference_blend[] = { reference[0], reference[1], reference[2] };
++      zenos_do_transform (plain, plain, reference, 1);
++      zenos_do_transform (plain, corrected, direct, 1);
++      zenos_do_transform (plain, plain_blend, reference_blend, 1);
++      zenos_do_transform (plain_blend, plain, reference_blend, 1);
++      zenos_do_transform (plain, blend, via_blend, 1);
++      zenos_do_transform (blend, corrected, via_blend, 1);
++      for (int c = 0; c < 3; c++)
++        {
++          g_assert_cmpfloat_with_epsilon (reference[c], direct[c], 0.0001f);
++          if (fabsf (reference_blend[c] - via_blend[c]) > 0.0001f)
++            {
++              g_test_message ("advanced=%d sample=%u channel=%d plain_blend=%s corrected_blend=%s", advanced, i, c,
++                clutter_color_state_to_string (plain_blend), clutter_color_state_to_string (blend));
++              ClutterColorTransform *t1 = clutter_color_transform_from_color_states (context, plain_blend, plain, CLUTTER_COLOR_STATE_TRANSFORM_OPAQUE);
++              ClutterColorTransform *t2 = clutter_color_transform_from_color_states (context, blend, corrected, CLUTTER_COLOR_STATE_TRANSFORM_OPAQUE);
++              g_test_message ("plain pipeline: %s; corrected pipeline: %s", clutter_color_pipeline_to_string (clutter_color_transform_get_pipeline (t1)), clutter_color_pipeline_to_string (clutter_color_transform_get_pipeline (t2)));
++              ClutterColorState *states[4][2] = {{plain, plain_blend}, {plain_blend, plain}, {plain, blend}, {blend, corrected}};
++              for (int j = 0; j < 4; j++) {
++                ClutterColorTransform *t = clutter_color_transform_from_color_states (context, states[j][0], states[j][1], CLUTTER_COLOR_STATE_TRANSFORM_OPAQUE);
++                ClutterColorPipeline *p = clutter_color_transform_get_pipeline (t);
++                g_test_message ("path%d: %s", j, clutter_color_pipeline_to_string (p));
++                for (const GList *l=clutter_color_pipeline_get_ops(p); l; l=l->next) {
++                  if (CLUTTER_IS_COLOR_OP_MATRIX_4X4(l->data)) {
++                    float m[16]; graphene_matrix_to_float(clutter_color_op_matrix_4x4_get_matrix(l->data),m);
++                    g_test_message("matrix path%d: %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g", j, m[0],m[1],m[2],m[3],m[4],m[5],m[6],m[7],m[8],m[9],m[10],m[11],m[12],m[13],m[14],m[15]);
++                  }
++                }
++              }
++
++            }
++          g_assert_cmpfloat_with_epsilon (reference_blend[c], via_blend[c], 0.0001f);
++        }
++    }
++  zenos_do_transform (sdr, plain, neutral_gray, 1);
++  zenos_do_transform (sdr, corrected, gray, 1);
++  /* Compare the actual HDR shader path with and without the profile.
++   * Out-of-sRGB primaries can produce negative blend values: the existing CPU
++   * transform clamps those, so it is not a round-trip HDR reference. */
++  ClutterActor *stage = clutter_test_get_stage ();
++  ClutterStageView *view = get_stage_view (stage);
++  GList *actors = create_actors (stage);
++  float baseline_blend[G_N_ELEMENTS (test_colors)][4];
++  float baseline_output[G_N_ELEMENTS (test_colors)][4];
++  actors_set_color_state (actors, plain);
++  stage_view_set_color_state (view, plain);
++  clutter_actor_queue_redraw (stage);
++  wait_for_paint (stage);
++  for (int i = 0; i < G_N_ELEMENTS (test_colors); i++)
++    {
++      cogl_framebuffer_read_pixels (clutter_stage_view_get_framebuffer (view),
++                                    i * ACTOR_SIZE, 0, 1, 1,
++                                    COGL_PIXEL_FORMAT_RGBA_FP_32323232_PRE,
++                                    (uint8_t *) baseline_blend[i]);
++      cogl_framebuffer_read_pixels (clutter_stage_view_get_onscreen (view),
++                                    i * ACTOR_SIZE, 0, 1, 1,
++                                    COGL_PIXEL_FORMAT_RGBA_FP_32323232_PRE,
++                                    (uint8_t *) baseline_output[i]);
++    }
++  stage_view_set_color_state (view, corrected);
++  clutter_actor_queue_redraw (stage);
++  wait_for_paint (stage);
++  for (int i = 0; i < G_N_ELEMENTS (test_colors); i++)
++    {
++      float blend_pixel[4], output_pixel[4];
++      cogl_framebuffer_read_pixels (clutter_stage_view_get_framebuffer (view),
++                                    i * ACTOR_SIZE, 0, 1, 1,
++                                    COGL_PIXEL_FORMAT_RGBA_FP_32323232_PRE,
++                                    (uint8_t *) blend_pixel);
++      cogl_framebuffer_read_pixels (clutter_stage_view_get_onscreen (view),
++                                    i * ACTOR_SIZE, 0, 1, 1,
++                                    COGL_PIXEL_FORMAT_RGBA_FP_32323232_PRE,
++                                    (uint8_t *) output_pixel);
++      for (int c = 0; c < 4; c++)
++        {
++          g_assert_cmpfloat_with_epsilon (baseline_blend[i][c], blend_pixel[c], 0.001f);
++          g_assert_cmpfloat_with_epsilon (baseline_output[i][c], output_pixel[c], 0.001f);
++        }
++    }
++  g_list_free_full (actors, (GDestroyNotify) clutter_actor_destroy);
++  /* Confirm the correction actually changes SDR, rather than bypassing all. */
++  if (advanced)
++    g_assert_cmpfloat (fabsf (gray[0] - neutral_gray[0]), >, 0.0001f);
++  else
++    g_assert_cmpfloat (gray[0], <, neutral_gray[0] - 0.01f);
++}
++
++static void
++color_state_transform_correction_hdr_bypass (void)
++{
++  check_correction_hdr_bypass (FALSE);
++}
++
++static void
++color_state_transform_grading_hdr_bypass (void)
++{
++  check_correction_hdr_bypass (TRUE);
++}
++
++static void
++color_state_transform_sdr_grading (void)
++{
++  ClutterContext *context = clutter_test_get_context ();
++  ClutterActor *stage = clutter_test_get_stage ();
++  ClutterStageView *view = get_stage_view (stage);
++  g_autoptr (ClutterColorState) source =
++    clutter_color_state_params_new (context, CLUTTER_COLORSPACE_SRGB,
++                                    CLUTTER_TRANSFER_FUNCTION_GAMMA22);
++  const float profiles[][10] = {
++    { 0, 1, 1, 1, 0, 1, 1, 1, 203, 0 },
++    { 0, 1.1f, .95f, 1.05f, .02f, 1, 1, 1, 204.44f, -1 },
++    { -.2f, 1.15f, 1.1f, .8f, .01f, .95f, 1.1f, 1.05f, 190, 12 },
++    { 0, 1, 1, 1, 0, 1, 1, 1, 203, 0 },
++  };
++  GList *actors = create_actors (stage);
++  actors_set_color_state (actors, source);
++  for (unsigned int i = 0; i < G_N_ELEMENTS (profiles); i++)
++    {
++      g_autoptr (ClutterColorState) target =
++        clutter_color_state_params_new (context, CLUTTER_COLORSPACE_BT2020,
++                                        CLUTTER_TRANSFER_FUNCTION_PQ);
++      clutter_color_state_params_set_sdr_grading (target, profiles[i]);
++      stage_view_set_color_state (view, target);
++      clutter_actor_queue_redraw (stage);
++      wait_for_paint (stage);
++      validate_transform (stage, source, clutter_stage_view_get_color_state (view), target);
++      if (i == 1)
++        {
++          /* Independently computed from Color Compare's saved encoded-RGB curve. */
++          float gray[] = { .5f, .5f, .5f };
++          zenos_do_transform (source, target, gray, 1);
++          for (int c = 0; c < 3; c++)
++            g_assert_cmpfloat_with_epsilon (gray[c], 0.424171f, 0.001f);
++        }
++    }
++  g_list_free_full (actors, (GDestroyNotify) clutter_actor_destroy);
++}
++
++static void
++color_state_transform_mixer_hdr_bypass (void)
++{
++  check_correction_hdr_bypass (2);
++}
++
++static void
++color_state_transform_sdr_mixer (void)
++{
++  ClutterContext *context = clutter_test_get_context ();
++  ClutterActor *stage = clutter_test_get_stage ();
++  ClutterStageView *view = get_stage_view (stage);
++  g_autoptr (ClutterColorState) source =
++    clutter_color_state_params_new (context, CLUTTER_COLORSPACE_SRGB,
++                                    CLUTTER_TRANSFER_FUNCTION_GAMMA22);
++  g_autoptr (ClutterColorState) plain =
++    clutter_color_state_params_new (context, CLUTTER_COLORSPACE_BT2020,
++                                    CLUTTER_TRANSFER_FUNCTION_PQ);
++  GList *actors = create_actors (stage);
++  actors_set_color_state (actors, source);
++  for (int band = -1; band < 7; band++)
++    {
++      float mixer[18];
++      g_autoptr (ClutterColorState) target =
++        clutter_color_state_params_new (context, CLUTTER_COLORSPACE_BT2020,
++                                        CLUTTER_TRANSFER_FUNCTION_PQ);
++      for (int i = 0; i < 18; i++) mixer[i] = i % 3 == 1 ? 1 : 0;
++      if (band >= 0 && band < 6)
++        {
++          mixer[3 * band] = band % 2 == 0 ? -9.25f : 7.35f;
++          mixer[3 * band + 1] = band % 2 == 0 ? 1.7f : .6f;
++          mixer[3 * band + 2] = band % 2 == 0 ? .2f : -.3f;
++        }
++      clutter_color_state_params_set_sdr_mixer (target, mixer);
++      if (band == -1 || band == 6)
++        g_assert_true (clutter_color_state_equals (plain, target));
++      stage_view_set_color_state (view, target);
++      clutter_actor_queue_redraw (stage);
++      wait_for_paint (stage);
++      validate_transform (stage, source, clutter_stage_view_get_color_state (view), target);
++      /* Any band's hue, saturation and brightness must leave neutrals alone. */
++      for (int step = 0; step <= 16; step++)
++        {
++          float gray[3] = { step / 16.0f, step / 16.0f, step / 16.0f };
++          float reference[3];
++          memcpy (reference, gray, sizeof gray);
++          zenos_do_transform (source, target, gray, 1);
++          zenos_do_transform (source, plain, reference, 1);
++          for (int c = 0; c < 3; c++)
++            g_assert_cmpfloat_with_epsilon (gray[c], reference[c], 0.0001f);
++        }
++      if (band == 0)
++        {
++          float yellow[3] = { 1, 1, 0 }, reference_yellow[3] = { 1, 1, 0 };
++          float red[3] = { 1, 0, 0 }, reference_red[3] = { 1, 0, 0 };
++          zenos_do_transform (source, target, yellow, 1);
++          zenos_do_transform (source, plain, reference_yellow, 1);
++          zenos_do_transform (source, target, red, 1);
++          zenos_do_transform (source, plain, reference_red, 1);
++          for (int c = 0; c < 3; c++)
++            g_assert_cmpfloat_with_epsilon (yellow[c], reference_yellow[c], 0.0001f);
++          g_assert_cmpfloat (fabsf (red[0] - reference_red[0]) + fabsf (red[1] - reference_red[1]), >, .005f);
++        }
++    }
++  g_list_free_full (actors, (GDestroyNotify) clutter_actor_destroy);
++}
++
++static float
++pq_test_nits (float encoded)
++{
++  const float m1 = 2610.0f / 16384, m2 = 2523.0f / 32;
++  const float c1 = 3424.0f / 4096, c2 = 2413.0f / 128, c3 = 2392.0f / 128;
++  float p = powf (encoded, 1 / m2);
++  return 10000 * powf (MAX (p - c1, 0) / (c2 - c3 * p), 1 / m1);
++}
++
++static void
++color_state_transform_grading_brightness (void)
++{
++  ClutterContext *context = clutter_test_get_context ();
++  ClutterActor *stage = clutter_test_get_stage ();
++  ClutterStageView *view = get_stage_view (stage);
++  g_autoptr (ClutterColorState) source =
++    clutter_color_state_params_new (context, CLUTTER_COLORSPACE_SRGB,
++                                    CLUTTER_TRANSFER_FUNCTION_GAMMA22);
++  const float accepted[10] = { 1, 1.1f, .95f, 1, .02f, 1, 1, 1, 204.44f, -1 };
++  const float factors[] = { 1, .5f, .2f, 1 };
++  GList *actors = create_actors (stage);
++  actors_set_color_state (actors, source);
++  for (unsigned int i = 0; i < G_N_ELEMENTS (factors); i++)
++    {
++      float mixer[18];
++      float white[3] = { 1, 1, 1 };
++      g_autoptr (ClutterColorState) target =
++        clutter_color_state_params_new_full (context, CLUTTER_COLORSPACE_BT2020,
++                                             CLUTTER_TRANSFER_FUNCTION_PQ, NULL, -1.0f,
++                                             .005f, 10000, 203 * factors[i], 10000);
++      for (int j = 0; j < 18; j++) mixer[j] = j % 3 == 1 ? 1 : 0;
++      mixer[1] = 1.12f;
++      clutter_color_state_params_set_sdr_grading (target, accepted);
++      clutter_color_state_params_set_sdr_mixer (target, mixer);
++      stage_view_set_color_state (view, target);
++      clutter_actor_queue_redraw (stage);
++      wait_for_paint (stage);
++      validate_transform (stage, source, clutter_stage_view_get_color_state (view), target);
++      zenos_do_transform (source, target, white, 1);
++      /* +1 EV and a 204.44-nit white must follow the desktop brightness factor. */
++      for (int c = 0; c < 3; c++)
++        g_assert_cmpfloat_with_epsilon (pq_test_nits (white[c]), 408.88f * factors[i], .5f);
++    }
++  g_list_free_full (actors, (GDestroyNotify) clutter_actor_destroy);
++}
++
++static void
++color_state_transform_dimmed_hdr_bypass (void)
++{
++  check_correction_hdr_bypass (3);
++}
++
++static void
++color_state_transform_sdr_slider_curve (void)
++{
++  ClutterContext *context = clutter_test_get_context ();
++  ClutterActor *stage = clutter_test_get_stage ();
++  ClutterStageView *view = get_stage_view (stage);
++  g_autoptr (ClutterColorState) source =
++    clutter_color_state_params_new (context, CLUTTER_COLORSPACE_SRGB,
++                                    CLUTTER_TRANSFER_FUNCTION_GAMMA22);
++  const float whites[] = { 1, 40, 100, 203, 400, 1000, 100, 1 };
++  const float profile[10] = { 1, 1.1f, .95f, 1, .02f, 1, 1, 1, 204.44f, -1 };
++  GList *actors = create_actors (stage);
++  g_autoptr (CoglFramebuffer) reused = NULL;
++  actors_set_color_state (actors, source);
++  for (unsigned int i = 0; i < G_N_ELEMENTS (whites); i++)
++    {
++      float white[3] = { 1, 1, 1 };
++      g_autoptr (ClutterColorState) target =
++        clutter_color_state_params_new (context, CLUTTER_COLORSPACE_BT2020,
++                                        CLUTTER_TRANSFER_FUNCTION_PQ);
++      clutter_color_state_params_set_sdr_grading (target, profile);
++      clutter_color_state_params_set_sdr_white (target, whites[i]);
++      stage_view_set_color_state (view, target);
++      clutter_actor_queue_redraw (stage);
++      wait_for_paint (stage);
++      if (reused)
++        g_assert_true (clutter_stage_view_get_framebuffer (view) == reused);
++      else
++        reused = g_object_ref (clutter_stage_view_get_framebuffer (view));
++      validate_transform (stage, source, clutter_stage_view_get_color_state (view), target);
++      zenos_do_transform (source, target, white, 1);
++      for (int c = 0; c < 3; c++)
++        g_assert_cmpfloat_with_epsilon (pq_test_nits (white[c]), 2 * whites[i], 2);
++    }
++  g_list_free_full (actors, (GDestroyNotify) clutter_actor_destroy);
++}
++
++static void
++color_state_transform_curve_hdr_bypass (void)
++{
++  check_correction_hdr_bypass (4);
++}
++
++/* SDR white/exposure follows the slider in P3/BT2020 without clipping gamut. */
++static void
++color_state_transform_wide_sdr_white (void)
++{
++  ClutterContext *context = clutter_test_get_context ();
++  ClutterActor *stage = clutter_test_get_stage ();
++  ClutterStageView *view = get_stage_view (stage);
++  const float whites[] = { 1, 40, 203, 400, 1000, 40 };
++  const float profile[10] = { 1, 1.1f, .95f, 1.2f, .02f, 1, 1, 1, 204.44f, 12 };
++  const ClutterColorspace gamuts[] = { CLUTTER_COLORSPACE_P3, CLUTTER_COLORSPACE_BT2020 };
++
++  for (unsigned g = 0; g < G_N_ELEMENTS (gamuts); g++)
++    {
++      g_autoptr (ClutterColorState) source =
++        clutter_color_state_params_new (context, gamuts[g], CLUTTER_TRANSFER_FUNCTION_GAMMA22);
++      g_autoptr (ClutterColorState) plain =
++        clutter_color_state_params_new (context, CLUTTER_COLORSPACE_BT2020, CLUTTER_TRANSFER_FUNCTION_PQ);
++      float reference[3] = { 1, .2f, .05f };
++      GList *actors = create_actors (stage);
++      actors_set_color_state (actors, source);
++      zenos_do_transform (source, plain, reference, 1);
++      for (unsigned i = 0; i < G_N_ELEMENTS (whites); i++)
++        {
++          float white[3] = { 1, 1, 1 }, saturated[3] = { 1, .2f, .05f };
++          g_autoptr (ClutterColorState) target =
++            clutter_color_state_params_new (context, CLUTTER_COLORSPACE_BT2020, CLUTTER_TRANSFER_FUNCTION_PQ);
++          clutter_color_state_params_set_sdr_grading (target, profile);
++          clutter_color_state_params_set_sdr_white (target, whites[i]);
++          stage_view_set_color_state (view, target);
++          clutter_actor_queue_redraw (stage);
++          wait_for_paint (stage);
++          /* Extreme P3 primaries exercise separate upstream blend-gamut behavior;
++           * compare common-gamut RGB and absolute white through this render path. */
++          for (int sample = 4; sample <= 6; sample++)
++            {
++              float rgb[3] = { test_colors[sample].r, test_colors[sample].g, test_colors[sample].b };
++              zenos_do_transform (source, target, rgb, 1);
++              g_assert_true (validate_one_transform (clutter_stage_view_get_onscreen (view),
++                sample * ACTOR_SIZE, rgb, test_colors + sample, "wide SDR -> output"));
++            }
++          zenos_do_transform (source, target, white, 1);
++          zenos_do_transform (source, target, saturated, 1);
++          for (int c = 0; c < 3; c++)
++            {
++              g_assert_cmpfloat_with_epsilon (pq_test_nits (white[c]), 2 * whites[i], 2);
++              g_assert_cmpfloat_with_epsilon (pq_test_nits (saturated[c]),
++                pq_test_nits (reference[c]) * 2 * whites[i] / 203, 2);
++            }
++        }
++      g_list_free_full (actors, (GDestroyNotify) clutter_actor_destroy);
++    }
++}
++
++
+ CLUTTER_TEST_SUITE (
++  CLUTTER_TEST_UNIT ("/color-state-transform/wide-sdr-white", color_state_transform_wide_sdr_white)
++  CLUTTER_TEST_UNIT ("/color-state-transform/sdr-slider-curve", color_state_transform_sdr_slider_curve)
++  CLUTTER_TEST_UNIT ("/color-state-transform/curve-hdr-bypass", color_state_transform_curve_hdr_bypass)
++  CLUTTER_TEST_UNIT ("/color-state-transform/grading-brightness", color_state_transform_grading_brightness)
++  CLUTTER_TEST_UNIT ("/color-state-transform/dimmed-hdr-bypass", color_state_transform_dimmed_hdr_bypass)
++  CLUTTER_TEST_UNIT ("/color-state-transform/sdr-mixer", color_state_transform_sdr_mixer)
++  CLUTTER_TEST_UNIT ("/color-state-transform/mixer-hdr-bypass", color_state_transform_mixer_hdr_bypass)
++  CLUTTER_TEST_UNIT ("/color-state-transform/sdr-grading", color_state_transform_sdr_grading)
++  CLUTTER_TEST_UNIT ("/color-state-transform/grading-hdr-bypass", color_state_transform_grading_hdr_bypass)
++  CLUTTER_TEST_UNIT ("/color-state-transform/sdr-correction", color_state_transform_sdr_correction)
++  CLUTTER_TEST_UNIT ("/color-state-transform/correction-hdr-bypass", color_state_transform_correction_hdr_bypass)
++
+   CLUTTER_TEST_UNIT ("/color-state-transform/pipeline-vs-state-cpu", color_pipeline_vs_color_state_cpu)
+   CLUTTER_TEST_UNIT ("/color-state-transform/pipeline-vs-state-shader", color_pipeline_vs_color_state_shader)
+   CLUTTER_TEST_UNIT ("/color-state-transform/icc-to-params", color_state_transform_icc_to_params)
+--- /dev/null
++++ b/src/tests/sdr-curve-unit.c
+@@ -0,0 +1,20 @@
++#include <assert.h>
++#include "../backends/meta-sdr-brightness-curve.h"
++int main (void)
++{
++  double a[5] = { 10, 50, 100, 200, 400 };
++  double b[5] = { 20, 100, 200, 400, 800 };
++  double factors[5] = { .1, .6, 1.1, 1.6, 2.1 };
++  for (int i = 0; i < 5; i++) {
++    assert (fabs (meta_sdr_curve_white (a, 5, factors[i]) - a[i]) < .0001);
++    assert (fabs (meta_sdr_curve_white (b, 5, factors[i]) - b[i]) < .0001);
++  }
++  assert (fabs (meta_sdr_curve_white (a, 5, .35) - 30) < .0001);
++  assert (meta_sdr_curve_white (a, 4, 1) == 0);
++  assert (meta_sdr_curve_white (a, 5, NAN) == 0);
++  a[2] = 49; assert (meta_sdr_curve_white (a, 5, 1) == 0);
++  a[2] = INFINITY; assert (meta_sdr_curve_white (a, 5, 1) == 0);
++  a[2] = 1001; assert (meta_sdr_curve_white (a, 5, 1) == 0);
++  a[2] = 0; assert (meta_sdr_curve_white (a, 5, 1) == 0);
++  return 0;
++}
+--- a/src/tests/clutter-test-utils.c
++++ b/src/tests/clutter-test-utils.c
+@@ -49,12 +49,24 @@
+  *
+  * Initializes the Clutter test environment.
+  */
++/* Mesa's software EGL device advertises DRM queries without a render node. */
++static gboolean
++software_renderer_log (const char *domain, GLogLevelFlags level, const char *message, gpointer data)
++{
++  if (g_strcmp0 (g_getenv ("LIBGL_ALWAYS_SOFTWARE"), "1") == 0 &&
++      g_strcmp0 (domain, "libmutter") == 0 &&
++      g_str_has_prefix (message, "Failed to query EGL render node path:"))
++    return FALSE;
++  return TRUE;
++}
++
+ void
+ clutter_test_init (int    *argc,
+                    char ***argv)
+ {
+   MetaContext *context;
+ 
++  g_test_log_set_fatal_handler (software_renderer_log, NULL);
+   context = meta_create_test_context (META_CONTEXT_TEST_TYPE_HEADLESS,
+                                       META_CONTEXT_TEST_FLAG_NO_X11);
+   g_assert_true (meta_context_configure (context, argc, argv, NULL));

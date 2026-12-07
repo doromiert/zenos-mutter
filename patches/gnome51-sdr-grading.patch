@@ -1,0 +1,1211 @@
+--- a/clutter/clutter/clutter-color-pipeline-shader.c
++++ b/clutter/clutter/clutter-color-pipeline-shader.c
+@@ -27,6 +27,7 @@
+ 
+ #include "clutter/clutter-backend-private.h"
+ #include "clutter/clutter-color-op.h"
++#include "clutter/clutter-color-state-params.h"
+ #include "clutter/clutter-color-pipeline.h"
+ #include "clutter/clutter-color-transform-private.h"
+ #include "clutter/clutter-main.h"
+@@ -669,6 +670,12 @@
+ 
+ static const ShaderOpInfo shader_op_infos[] = {
+   {
++    .get_type = clutter_color_op_sdr_correction_get_type,
++    .get_declarations = clutter_color_op_sdr_correction_declarations,
++    .invocation = "vec4 (sdr_correction (color.rgb), color.a)",
++    .update_state = clutter_color_op_sdr_correction_update_state,
++  },
++  {
+     .get_type = clutter_color_op_clamp_unit_get_type,
+     .shader_source = clamp_unit_source,
+     .invocation = "vec4 (clamp_unit (color.rgb), clamp (color.a, 0.0, 1.0))",
+--- a/clutter/clutter/clutter-color-state-params.c
++++ b/clutter/clutter/clutter-color-state-params.c
+@@ -25,6 +25,9 @@
+  */
+ 
+ #include "config.h"
++#include <math.h>
++#include <string.h>
++#include "clutter/clutter-color-op.h"
+ 
+ #include "clutter/clutter-color-state-params.h"
+ 
+@@ -53,6 +56,13 @@
+   ClutterColorimetry colorimetry;
+   ClutterEOTF eotf;
+   ClutterLuminance luminance;
++  float sdr_gamma;
++  float sdr_saturation;
++  gboolean sdr_grading_enabled;
++  float sdr_grading[10];
++  float sdr_grading_reference;
++  gboolean sdr_mixer_enabled;
++  float sdr_mixer[18];
+ } ClutterColorStateParams;
+ 
+ G_DEFINE_TYPE (ClutterColorStateParams,
+@@ -132,7 +142,18 @@
+   target_lum =
+     clutter_color_state_params_get_luminance (other_color_state_params);
+ 
+-  return clutter_luminance_equal (lum, target_lum);
++  return clutter_luminance_equal (lum, target_lum) &&
++         color_state_params->sdr_gamma == other_color_state_params->sdr_gamma &&
++         color_state_params->sdr_saturation == other_color_state_params->sdr_saturation &&
++         color_state_params->sdr_mixer_enabled == other_color_state_params->sdr_mixer_enabled &&
++         (!color_state_params->sdr_mixer_enabled ||
++          memcmp (color_state_params->sdr_mixer, other_color_state_params->sdr_mixer,
++                  sizeof color_state_params->sdr_mixer) == 0) &&
++         color_state_params->sdr_grading_enabled == other_color_state_params->sdr_grading_enabled &&
++         (!color_state_params->sdr_grading_enabled ||
++          (color_state_params->sdr_grading_reference == other_color_state_params->sdr_grading_reference &&
++           memcmp (color_state_params->sdr_grading, other_color_state_params->sdr_grading,
++                   sizeof color_state_params->sdr_grading) == 0));
+ }
+ 
+ static char *
+@@ -249,10 +270,26 @@
+ 
+   g_object_get (G_OBJECT (color_state), "context", &context, NULL);
+ 
+-  return clutter_color_state_params_new_from_primitives (context,
+-                                                         blending_colorimetry,
+-                                                         blending_eotf,
+-                                                         blending_luminance);
++  ClutterColorState *blending_state =
++    clutter_color_state_params_new_from_primitives (context,
++                                                    blending_colorimetry,
++                                                    blending_eotf,
++                                                    blending_luminance);
++  clutter_color_state_params_set_sdr_correction (blending_state,
++                                                 color_state_params->sdr_gamma,
++                                                 color_state_params->sdr_saturation);
++  if (color_state_params->sdr_mixer_enabled)
++    clutter_color_state_params_set_sdr_mixer (blending_state,
++                                             color_state_params->sdr_mixer);
++  if (color_state_params->sdr_grading_enabled)
++    {
++      clutter_color_state_params_set_sdr_grading (blending_state,
++                                                 color_state_params->sdr_grading);
++      /* Keep the output EOTF baseline, not the blend space or brightness-adjusted white. */
++      CLUTTER_COLOR_STATE_PARAMS (blending_state)->sdr_grading_reference =
++        color_state_params->sdr_grading_reference;
++    }
++  return blending_state;
+ }
+ 
+ static guint
+@@ -291,6 +328,8 @@
+ static void
+ clutter_color_state_params_init (ClutterColorStateParams *color_state_params)
+ {
++  color_state_params->sdr_gamma = 1.0f;
++  color_state_params->sdr_saturation = 1.0f;
+ }
+ 
+ /**
+@@ -568,3 +607,405 @@
+                                                          eotf,
+                                                          lum);
+ }
++
++/* Set only while constructing a new output/blending color state. */
++void
++clutter_color_state_params_set_sdr_correction (ClutterColorState *state,
++                                               float gamma,
++                                               float saturation)
++{
++  ClutterColorStateParams *params = CLUTTER_COLOR_STATE_PARAMS (state);
++  g_return_if_fail (isfinite (gamma) && gamma >= 0.5f && gamma <= 2.0f);
++  g_return_if_fail (isfinite (saturation) && saturation >= 0.0f && saturation <= 2.0f);
++  params->sdr_gamma = gamma;
++  params->sdr_saturation = saturation;
++}
++
++/* Values follow Color Compare: EV, contrast, gamma, saturation, shadows,
++ * RGB gains, SDR white nits and hue degrees. HDR intermediates bypass grading. */
++void
++clutter_color_state_params_set_sdr_grading (ClutterColorState *state,
++                                          const float values[10])
++{
++  static const float lower[10] = { -2, .5, .5, 0, -.2, .5, .5, .5, 80, -45 };
++  static const float upper[10] = { 2, 2, 2, 2, .2, 1.5, 1.5, 1.5, 400, 45 };
++  ClutterColorStateParams *params;
++
++  g_return_if_fail (CLUTTER_IS_COLOR_STATE_PARAMS (state));
++  g_return_if_fail (values != NULL);
++  for (int i = 0; i < 10; i++)
++    g_return_if_fail (isfinite (values[i]) && values[i] >= lower[i] && values[i] <= upper[i]);
++  params = CLUTTER_COLOR_STATE_PARAMS (state);
++  memcpy (params->sdr_grading, values, sizeof params->sdr_grading);
++  /* An adjusted output white here would cancel GNOME's brightness factor. */
++  params->sdr_grading_reference =
++    clutter_eotf_get_default_luminance (params->eotf)->ref;
++  params->sdr_grading_enabled = TRUE;
++}
++
++/* Six cyclic bands: red/yellow/green/cyan/blue/magenta, hue/saturation/EV. */
++void
++clutter_color_state_params_set_sdr_mixer (ClutterColorState *state,
++                                        const float values[18])
++{
++  const float lower[3] = { -30, 0, -1 };
++  const float upper[3] = { 30, 2, 1 };
++  const float neutral[3] = { 0, 1, 0 };
++  ClutterColorStateParams *params;
++  gboolean enabled = FALSE;
++  g_return_if_fail (CLUTTER_IS_COLOR_STATE_PARAMS (state));
++  g_return_if_fail (values != NULL);
++  for (int i = 0; i < 18; i++)
++    {
++      g_return_if_fail (isfinite (values[i]) && values[i] >= lower[i % 3] && values[i] <= upper[i % 3]);
++      enabled |= values[i] != neutral[i % 3];
++    }
++  params = CLUTTER_COLOR_STATE_PARAMS (state);
++  memcpy (params->sdr_mixer, values, sizeof params->sdr_mixer);
++  params->sdr_mixer_enabled = enabled;
++}
++
++/* Called after global grading, while constructing a new output state. */
++void
++clutter_color_state_params_set_sdr_white (ClutterColorState *state,
++                                         float              white)
++{
++  ClutterColorStateParams *params = CLUTTER_COLOR_STATE_PARAMS (state);
++  g_return_if_fail (isfinite (white) && white >= 1 && white <= 1000);
++  if (!params->sdr_grading_enabled)
++    {
++      const float neutral[10] = { 0, 1, 1 / params->sdr_gamma,
++                                 params->sdr_saturation, 0, 1, 1, 1, 203, 0 };
++      clutter_color_state_params_set_sdr_grading (state, neutral);
++    }
++  /* Existing profile values stay intact; only SDR's normalization changes.
++   * Native HDR skips this operation, including through the blend state. */
++  params->sdr_grading_reference =
++    clutter_eotf_get_default_luminance (params->eotf)->ref *
++    params->sdr_grading[8] / white;
++}
++
++/* HDR blending buffers use a gamma transfer function too. Mastering headroom,
++ * not the transfer-function name, distinguishes them from SDR source content. */
++static gboolean
++needs_sdr_correction (ClutterColorStateParams *source,
++                      ClutterColorStateParams *target)
++{
++  ClutterColorimetry srgb = { .type = CLUTTER_COLORIMETRY_TYPE_COLORSPACE,
++                             .colorspace = CLUTTER_COLORSPACE_SRGB };
++  const ClutterLuminance *lum = clutter_color_state_params_get_luminance (source);
++
++  return (target->sdr_mixer_enabled || target->sdr_grading_enabled ||
++          target->sdr_gamma != 1.0f || target->sdr_saturation != 1.0f) &&
++         !(source->eotf.type == CLUTTER_EOTF_TYPE_NAMED &&
++           source->eotf.tf_name == CLUTTER_TRANSFER_FUNCTION_PQ) &&
++         lum->mastering_max <= lum->ref * 1.01f &&
++         (clutter_colorimetry_equal (&source->colorimetry, &srgb) ||
++          target->sdr_grading_enabled);
++}
++
++/* SDR white/exposure is independent of gamut. Keep the sRGB appearance profile
++ * out of wide-gamut RGB so neutral P3 colors retain their full gamut. */
++static float
++sdr_white_only_scale (ClutterColorStateParams *source,
++                       ClutterColorStateParams *target)
++{
++  ClutterColorimetry srgb = { .type = CLUTTER_COLORIMETRY_TYPE_COLORSPACE,
++                             .colorspace = CLUTTER_COLORSPACE_SRGB };
++
++  if (!target->sdr_grading_enabled ||
++      clutter_colorimetry_equal (&source->colorimetry, &srgb))
++    return 0;
++  return exp2f (target->sdr_grading[0]) * target->sdr_grading[8] /
++         target->sdr_grading_reference;
++}
++
++
++
++gboolean
++clutter_color_state_params_equal_encoding (ClutterColorState *a, ClutterColorState *b)
++{
++  if (!CLUTTER_IS_COLOR_STATE_PARAMS (a) || !CLUTTER_IS_COLOR_STATE_PARAMS (b)) return FALSE;
++  ClutterColorStateParams *pa = CLUTTER_COLOR_STATE_PARAMS (a), *pb = CLUTTER_COLOR_STATE_PARAMS (b);
++  return clutter_colorimetry_equal (&pa->colorimetry, &pb->colorimetry) &&
++         clutter_eotf_equal (&pa->eotf, &pb->eotf) &&
++         clutter_luminance_equal (clutter_color_state_params_get_luminance (pa),
++                                  clutter_color_state_params_get_luminance (pb));
++}
++gboolean
++clutter_color_state_params_needs_sdr_correction (ClutterColorState *a, ClutterColorState *b)
++{
++  return CLUTTER_IS_COLOR_STATE_PARAMS (a) && CLUTTER_IS_COLOR_STATE_PARAMS (b) &&
++         needs_sdr_correction (CLUTTER_COLOR_STATE_PARAMS (a), CLUTTER_COLOR_STATE_PARAMS (b));
++}
++
++static const char sdr_correction_source[] =
++
++    "uniform float sdr_white_only;\n"
++    "uniform float sdr_gamma;\n"
++    "uniform float sdr_saturation;\n"
++    "uniform float sdr_grading_enabled;\n"
++    "uniform float sdr_grading[10];\n"
++    "float grading_encode (float x) {\n"
++    "  x = max (x, 0.0);\n"
++    "  return x <= 0.0031308 ? x * 12.92 : 1.055 * pow (x, 1.0 / 2.4) - 0.055;\n"
++    "}\n"
++    "float grading_decode (float x) {\n"
++    "  return x <= 0.04045 ? x / 12.92 : pow ((x + 0.055) / 1.055, 2.4);\n"
++    "}\n"
++    "uniform float sdr_mixer_enabled;\n"
++    "uniform float sdr_mixer[18];\n"
++    "vec3 sdr_mix (vec3 color, vec3 original) {\n"
++    "  if (sdr_mixer_enabled < 0.5) return color;\n"
++    "  vec3 encoded = clamp (vec3 (grading_encode (original.r), grading_encode (original.g), grading_encode (original.b)), 0.0, 1.0);\n"
++    "  float hi = max (max (encoded.r, encoded.g), encoded.b);\n"
++    "  float lo = min (min (encoded.r, encoded.g), encoded.b);\n"
++    "  float delta = hi - lo;\n"
++    "  float saturation = hi > 0.0 ? delta / hi : 0.0;\n"
++    "  float mask = smoothstep (0.02, 0.15, saturation);\n"
++    "  if (mask == 0.0) return color;\n"
++    "  float hue = hi == encoded.r ? (encoded.g - encoded.b) / delta :\n"
++    "              hi == encoded.g ? 2.0 + (encoded.b - encoded.r) / delta :\n"
++    "                                4.0 + (encoded.r - encoded.g) / delta;\n"
++    "  if (hue < 0.0) hue += 6.0;\n"
++    "  vec3 adjustment = vec3 (0.0);\n"
++    "  for (int band = 0; band < 6; band++) {\n"
++    "    float distance = abs (hue - float (band));\n"
++    "    distance = min (distance, 6.0 - distance);\n"
++    "    float weight = smoothstep (0.0, 1.0, clamp (1.0 - distance, 0.0, 1.0));\n"
++    "    adjustment += weight * vec3 (sdr_mixer[3 * band], sdr_mixer[3 * band + 1] - 1.0, sdr_mixer[3 * band + 2]);\n"
++    "  }\n"
++    "  adjustment *= mask;\n"
++    "  float y = dot (color, vec3 (0.2126, 0.7152, 0.0722));\n"
++    "  float u = (color.b - y) / 1.8556;\n"
++    "  float v = (color.r - y) / 1.5748;\n"
++    "  float angle = adjustment.x * 0.01745329252;\n"
++    "  float ru = (u * cos (angle) - v * sin (angle)) * (1.0 + adjustment.y);\n"
++    "  float rv = (u * sin (angle) + v * cos (angle)) * (1.0 + adjustment.y);\n"
++    "  color.r = y + 1.5748 * rv;\n"
++    "  color.b = y + 1.8556 * ru;\n"
++    "  color.g = (y - 0.2126 * color.r - 0.0722 * color.b) / 0.7152;\n"
++    "  return color * exp2 (adjustment.z);\n"
++    "}\n"
++    "vec3 sdr_grade (vec3 color) {\n"
++    "  vec3 encoded = vec3 (grading_encode (color.r), grading_encode (color.g), grading_encode (color.b));\n"
++    "  encoded = clamp ((encoded - vec3 (0.5)) * sdr_grading[1] + vec3 (0.5) +\n"
++    "                   sdr_grading[4] * pow (vec3 (1.0) - clamp (encoded, 0.0, 1.0), vec3 (2.0)), 0.0, 1.0);\n"
++    "  encoded = pow (encoded, vec3 (1.0 / sdr_grading[2]));\n"
++    "  color = vec3 (grading_decode (encoded.r), grading_decode (encoded.g), grading_decode (encoded.b));\n"
++    "  color *= exp2 (sdr_grading[0]) * vec3 (sdr_grading[5], sdr_grading[6], sdr_grading[7]);\n"
++    "  float y = dot (color, vec3 (0.2126, 0.7152, 0.0722));\n"
++    "  color = mix (vec3 (y), color, sdr_grading[3]);\n"
++    "  float u = (color.b - y) / 1.8556;\n"
++    "  float v = (color.r - y) / 1.5748;\n"
++    "  float angle = sdr_grading[9] * 0.01745329252;\n"
++    "  float rotated_u = u * cos (angle) - v * sin (angle);\n"
++    "  float rotated_v = u * sin (angle) + v * cos (angle);\n"
++    "  color.r = y + 1.5748 * rotated_v;\n"
++    "  color.b = y + 1.8556 * rotated_u;\n"
++    "  color.g = (y - 0.2126 * color.r - 0.0722 * color.b) / 0.7152;\n"
++    "  return color * sdr_grading[8];\n"
++    "}\n"
++    "vec3 sdr_correction (vec3 color) {\n"
++    "  if (sdr_white_only > 0.0) return color * sdr_white_only;\n"
++    "  vec3 original = color;\n"
++    "  if (sdr_grading_enabled > 0.5) return sdr_mix (sdr_grade (color), original);\n"
++    "  color = pow (max (color, vec3 (0.0)), vec3 (sdr_gamma));\n"
++    "  float peak = max (max (color.r, color.g), color.b);\n"
++    "  return sdr_mix (clamp (mix (vec3 (peak), color, sdr_saturation), 0.0, 1.0), original);\n"
++    "}\n";
++
++static void
++apply_sdr_grading_rgb (float rgb[4], const float p[10], float reference_white)
++{
++  float luminance, u, v, angle, rotated_u, rotated_v;
++  for (int c = 0; c < 3; c++)
++    {
++      float x = MAX (rgb[c], 0.0f);
++      float encoded = x <= 0.0031308f ? x * 12.92f : 1.055f * powf (x, 1.0f / 2.4f) - 0.055f;
++      float shadows = 1.0f - CLAMP (encoded, 0.0f, 1.0f);
++      encoded = CLAMP ((encoded - 0.5f) * p[1] + 0.5f + p[4] * shadows * shadows, 0.0f, 1.0f);
++      encoded = powf (encoded, 1.0f / p[2]);
++      rgb[c] = (encoded <= 0.04045f ? encoded / 12.92f : powf ((encoded + 0.055f) / 1.055f, 2.4f)) *
++               exp2f (p[0]) * p[5 + c];
++    }
++  luminance = 0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2];
++  for (int c = 0; c < 3; c++)
++    rgb[c] = luminance + (rgb[c] - luminance) * p[3];
++  u = (rgb[2] - luminance) / 1.8556f;
++  v = (rgb[0] - luminance) / 1.5748f;
++  angle = p[9] * 0.01745329252f;
++  rotated_u = u * cosf (angle) - v * sinf (angle);
++  rotated_v = u * sinf (angle) + v * cosf (angle);
++  rgb[0] = luminance + 1.5748f * rotated_v;
++  rgb[2] = luminance + 1.8556f * rotated_u;
++  rgb[1] = (luminance - 0.2126f * rgb[0] - 0.0722f * rgb[2]) / 0.7152f;
++  for (int c = 0; c < 3; c++)
++    rgb[c] *= p[8] / reference_white;
++}
++
++static float
++mixer_smoothstep (float low, float high, float value)
++{
++  float t = CLAMP ((value - low) / (high - low), 0.0f, 1.0f);
++  return t * t * (3.0f - 2.0f * t);
++}
++
++static void
++apply_sdr_mixer_rgb (float rgb[4], const float original[3], const float p[18])
++{
++  float encoded[3], hi, lo, delta, saturation, mask, hue;
++  float adjustment[3] = { 0 };
++  float y, u, v, angle, ru, rv;
++  for (int c = 0; c < 3; c++)
++    {
++      float x = MAX (original[c], 0.0f);
++      encoded[c] = CLAMP (x <= 0.0031308f ? x * 12.92f :
++                          1.055f * powf (x, 1.0f / 2.4f) - 0.055f, 0.0f, 1.0f);
++    }
++  hi = MAX (MAX (encoded[0], encoded[1]), encoded[2]);
++  lo = MIN (MIN (encoded[0], encoded[1]), encoded[2]);
++  delta = hi - lo;
++  saturation = hi > 0 ? delta / hi : 0;
++  mask = mixer_smoothstep (0.02f, 0.15f, saturation);
++  if (mask == 0)
++    return;
++  hue = hi == encoded[0] ? (encoded[1] - encoded[2]) / delta :
++        hi == encoded[1] ? 2 + (encoded[2] - encoded[0]) / delta :
++                          4 + (encoded[0] - encoded[1]) / delta;
++  if (hue < 0) hue += 6;
++  for (int band = 0; band < 6; band++)
++    {
++      float distance = fabsf (hue - band);
++      float weight;
++      distance = MIN (distance, 6 - distance);
++      weight = mixer_smoothstep (0, 1, CLAMP (1 - distance, 0.0f, 1.0f));
++      adjustment[0] += weight * p[3 * band];
++      adjustment[1] += weight * (p[3 * band + 1] - 1);
++      adjustment[2] += weight * p[3 * band + 2];
++    }
++  for (int c = 0; c < 3; c++) adjustment[c] *= mask;
++  y = 0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2];
++  u = (rgb[2] - y) / 1.8556f;
++  v = (rgb[0] - y) / 1.5748f;
++  angle = adjustment[0] * 0.01745329252f;
++  ru = (u * cosf (angle) - v * sinf (angle)) * (1 + adjustment[1]);
++  rv = (u * sinf (angle) + v * cosf (angle)) * (1 + adjustment[1]);
++  rgb[0] = y + 1.5748f * rv;
++  rgb[2] = y + 1.8556f * ru;
++  rgb[1] = (y - 0.2126f * rgb[0] - 0.0722f * rgb[2]) / 0.7152f;
++  for (int c = 0; c < 3; c++) rgb[c] *= exp2f (adjustment[2]);
++}
++
++
++
++typedef struct {
++  float sdr_gamma, sdr_saturation;
++  gboolean sdr_grading_enabled;
++  float sdr_grading[10], sdr_grading_reference;
++  gboolean sdr_mixer_enabled;
++  float sdr_mixer[18];
++} SdrAppearance;
++typedef struct _ClutterColorOpSdrCorrection {
++  ClutterColorOp parent;
++  SdrAppearance target;
++  float white_scale;
++} ClutterColorOpSdrCorrection;
++typedef struct _ClutterColorOpSdrCorrectionClass {
++  ClutterColorOpClass parent;
++} ClutterColorOpSdrCorrectionClass;
++G_DEFINE_TYPE (ClutterColorOpSdrCorrection, clutter_color_op_sdr_correction, CLUTTER_TYPE_COLOR_OP)
++
++static void
++sdr_correction_transform (ClutterColorOp *op, float *data, size_t n_samples)
++{
++  ClutterColorOpSdrCorrection *self = (ClutterColorOpSdrCorrection *) op;
++  SdrAppearance *target = &self->target;
++  float white_scale = self->white_scale;
++  for (size_t i = 0; i < n_samples; i++, data += 4)
++    {
++      float original[3] = { data[0], data[1], data[2] };
++      if (white_scale > 0)
++        {
++          for (int c = 0; c < 3; c++) data[c] *= white_scale;
++          continue;
++        }
++      if (target->sdr_grading_enabled)
++        apply_sdr_grading_rgb (data, target->sdr_grading, target->sdr_grading_reference);
++      else
++        {
++          float peak;
++          for (int c = 0; c < 3; c++) data[c] = powf (MAX (data[c], 0), target->sdr_gamma);
++          peak = MAX (MAX (data[0], data[1]), data[2]);
++          for (int c = 0; c < 3; c++) data[c] = CLAMP (peak + (data[c] - peak) * target->sdr_saturation, 0, 1);
++        }
++      if (target->sdr_mixer_enabled) apply_sdr_mixer_rgb (data, original, target->sdr_mixer);
++    }
++}
++static void
++clutter_color_op_sdr_correction_class_init (ClutterColorOpSdrCorrectionClass *klass)
++{
++  CLUTTER_COLOR_OP_CLASS (klass)->do_transform = sdr_correction_transform;
++}
++static void
++clutter_color_op_sdr_correction_init (ClutterColorOpSdrCorrection *self) {}
++
++ClutterColorOp *
++clutter_color_state_params_create_sdr_op (ClutterColorState *source, ClutterColorState *target)
++{
++  ClutterColorOpSdrCorrection *op;
++  if (!CLUTTER_IS_COLOR_STATE_PARAMS (source) || !CLUTTER_IS_COLOR_STATE_PARAMS (target) ||
++      !needs_sdr_correction (CLUTTER_COLOR_STATE_PARAMS (source), CLUTTER_COLOR_STATE_PARAMS (target)))
++    return NULL;
++  op = g_object_new (clutter_color_op_sdr_correction_get_type (), NULL);
++  ClutterColorStateParams *params = CLUTTER_COLOR_STATE_PARAMS (target);
++  op->white_scale = sdr_white_only_scale (CLUTTER_COLOR_STATE_PARAMS (source), params);
++  op->target.sdr_gamma = params->sdr_gamma;
++  op->target.sdr_saturation = params->sdr_saturation;
++  op->target.sdr_grading_enabled = params->sdr_grading_enabled;
++  op->target.sdr_grading_reference = params->sdr_grading_reference;
++  op->target.sdr_mixer_enabled = params->sdr_mixer_enabled;
++  memcpy (op->target.sdr_grading, params->sdr_grading, sizeof params->sdr_grading);
++  memcpy (op->target.sdr_mixer, params->sdr_mixer, sizeof params->sdr_mixer);
++  return CLUTTER_COLOR_OP (op);
++}
++
++char *
++clutter_color_op_sdr_correction_declarations (ClutterColorOp *op, size_t op_id)
++{
++  /* A source-to-target transform contains at most one SDR appearance operation. */
++  return g_strdup (sdr_correction_source);
++}
++
++void
++clutter_color_op_sdr_correction_update_state (ClutterColorOp *op, size_t op_id, CoglPipeline *pipeline)
++{
++  ClutterColorOpSdrCorrection *self = (ClutterColorOpSdrCorrection *) op;
++  SdrAppearance *target_color_state_params = &self->target;
++      cogl_pipeline_set_uniform_1f (pipeline,
++        cogl_pipeline_get_uniform_location (pipeline, "sdr_white_only"),
++        self->white_scale);
++      int gamma_location = cogl_pipeline_get_uniform_location (pipeline, "sdr_gamma");
++      int saturation_location = cogl_pipeline_get_uniform_location (pipeline, "sdr_saturation");
++      cogl_pipeline_set_uniform_1f (pipeline, gamma_location, target_color_state_params->sdr_gamma);
++      cogl_pipeline_set_uniform_1f (pipeline, saturation_location, target_color_state_params->sdr_saturation);
++      cogl_pipeline_set_uniform_1f (pipeline,
++        cogl_pipeline_get_uniform_location (pipeline, "sdr_grading_enabled"),
++        target_color_state_params->sdr_grading_enabled ? 1.0f : 0.0f);
++      cogl_pipeline_set_uniform_1f (pipeline,
++        cogl_pipeline_get_uniform_location (pipeline, "sdr_mixer_enabled"),
++        target_color_state_params->sdr_mixer_enabled ? 1.0f : 0.0f);
++      if (target_color_state_params->sdr_mixer_enabled)
++        cogl_pipeline_set_uniform_float (pipeline,
++          cogl_pipeline_get_uniform_location (pipeline, "sdr_mixer[0]"),
++          1, 18, target_color_state_params->sdr_mixer);
++      if (target_color_state_params->sdr_grading_enabled)
++        {
++          float values[10];
++          memcpy (values, target_color_state_params->sdr_grading, sizeof values);
++          values[8] /= target_color_state_params->sdr_grading_reference;
++          cogl_pipeline_set_uniform_float (pipeline,
++            cogl_pipeline_get_uniform_location (pipeline, "sdr_grading[0]"),
++            1, 10, values);
++        }
++}
+--- a/clutter/clutter/clutter-color-state-params.h
++++ b/clutter/clutter/clutter-color-state-params.h
+@@ -24,6 +24,7 @@
+ #endif
+ 
+ #include "clutter/clutter-color-state.h"
++#include "clutter/clutter-color-op.h"
+ #include "clutter/clutter-color-utils.h"
+ 
+ G_BEGIN_DECLS
+@@ -70,4 +71,29 @@
+ CLUTTER_EXPORT
+ const ClutterLuminance * clutter_color_state_params_get_luminance (ClutterColorStateParams *color_state_params);
+ 
++CLUTTER_EXPORT
++void clutter_color_state_params_set_sdr_correction (ClutterColorState *state,
++                                                     float gamma,
++                                                     float saturation);
++
++CLUTTER_EXPORT
++void clutter_color_state_params_set_sdr_grading (ClutterColorState *state,
++                                                const float values[10]);
++
++CLUTTER_EXPORT
++void clutter_color_state_params_set_sdr_mixer (ClutterColorState *state,
++                                              const float values[18]);
++
++CLUTTER_EXPORT
++void clutter_color_state_params_set_sdr_white (ClutterColorState *state,
++                                                float white);
++
++CLUTTER_EXPORT
++GType clutter_color_op_sdr_correction_get_type (void);
++gboolean clutter_color_state_params_equal_encoding (ClutterColorState *a, ClutterColorState *b);
++gboolean clutter_color_state_params_needs_sdr_correction (ClutterColorState *a, ClutterColorState *b);
++ClutterColorOp * clutter_color_state_params_create_sdr_op (ClutterColorState *source, ClutterColorState *target);
++char * clutter_color_op_sdr_correction_declarations (ClutterColorOp *op, size_t op_id);
++void clutter_color_op_sdr_correction_update_state (ClutterColorOp *op, size_t op_id, CoglPipeline *pipeline);
++
+ G_END_DECLS
+--- a/clutter/clutter/clutter-color-transform.c
++++ b/clutter/clutter/clutter-color-transform.c
+@@ -297,7 +297,8 @@
+ 
+ static void
+ add_params_to_linear_bt2020_ops (ClutterColorPipeline    *pipeline,
+-                                 ClutterColorStateParams *params)
++                                 ClutterColorStateParams *params,
++                                 ClutterColorState *target)
+ {
+   const ClutterEOTF *eotf;
+   graphene_matrix_t to_linear_bt2020_stack;
+@@ -312,6 +313,11 @@
+     if (eotf_op)
+       clutter_color_pipeline_take_op (pipeline, eotf_op);
+   }
++
++  /* SDR appearance belongs in the source RGB space, before gamut/luminance mapping. */
++  ClutterColorOp *sdr_op = clutter_color_state_params_create_sdr_op (CLUTTER_COLOR_STATE (params), target);
++  if (sdr_op)
++    clutter_color_pipeline_take_op (pipeline, sdr_op);
+ 
+   /* 2. Transform to linear BT.2020 D65 (via XYZ) */
+   get_params_to_linear_bt2020 (params, &to_linear_bt2020_stack);
+@@ -959,12 +965,13 @@
+ 
+ static void
+ add_to_linear_bt2020_ops (ClutterColorPipeline *pipeline,
+-                          ClutterColorState    *color_state)
++                           ClutterColorState    *color_state,
++                           ClutterColorState    *target)
+ {
+   if (CLUTTER_IS_COLOR_STATE_PARAMS (color_state))
+     {
+       add_params_to_linear_bt2020_ops (pipeline,
+-                                       CLUTTER_COLOR_STATE_PARAMS (color_state));
++                                       CLUTTER_COLOR_STATE_PARAMS (color_state), target);
+     }
+   else if (CLUTTER_IS_COLOR_STATE_ICC (color_state))
+     {
+@@ -1037,7 +1044,7 @@
+   else
+     {
+       /* source → linear BT.2020 D65 → target */
+-      add_to_linear_bt2020_ops (pipeline, source_color_state);
++      add_to_linear_bt2020_ops (pipeline, source_color_state, target_color_state);
+       add_luminance_mapping_op (pipeline, source_color_state, target_color_state);
+       add_from_linear_bt2020_ops (pipeline, target_color_state);
+     }
+@@ -1057,7 +1064,9 @@
+   transform = g_object_new (CLUTTER_TYPE_COLOR_TRANSFORM, NULL);
+   pipeline = g_object_new (CLUTTER_TYPE_COLOR_PIPELINE, NULL);
+ 
+-  if (!clutter_color_state_equals (source_color_state, target_color_state))
++  if (!clutter_color_state_equals (source_color_state, target_color_state) &&
++      !(clutter_color_state_params_equal_encoding (source_color_state, target_color_state) &&
++        !clutter_color_state_params_needs_sdr_correction (source_color_state, target_color_state)))
+     build_transform_pipeline (pipeline, source_color_state, target_color_state, flags);
+ 
+   clutter_color_pipeline_simplify (pipeline);
+@@ -1110,9 +1119,16 @@
+   const ColorTransformCacheKey *ka = a;
+   const ColorTransformCacheKey *kb = b;
+ 
+-  return clutter_color_state_equals (ka->source, kb->source) &&
+-         clutter_color_state_equals (ka->target, kb->target) &&
+-         ka->flags == kb->flags;
++  if (ka->flags != kb->flags)
++    return FALSE;
++  if (clutter_color_state_equals (ka->source, kb->source) &&
++      clutter_color_state_equals (ka->target, kb->target))
++    return TRUE;
++  /* An SDR appearance change must reuse the exact same HDR transform. */
++  return !clutter_color_state_params_needs_sdr_correction (ka->source, ka->target) &&
++         !clutter_color_state_params_needs_sdr_correction (kb->source, kb->target) &&
++         clutter_color_state_params_equal_encoding (ka->source, kb->source) &&
++         clutter_color_state_params_equal_encoding (ka->target, kb->target);
+ }
+ 
+ static void
+--- a/clutter/clutter/clutter-paint-context.c
++++ b/clutter/clutter/clutter-paint-context.c
+@@ -299,7 +299,14 @@
+ }
+ 
+ /**
+- * clutter_paint_context_get_target_color_state: (skip)
++ * clutter_paint_context_get_target_color_state:
++ * @paint_context: the paint context
++ *
++ * Returns the encoding currently used by the paint target. Effects that retain
++ * child pixels in an offscreen buffer must preserve this state, rather than
++ * tone mapping HDR children to their parent actor's SDR color state.
++ *
++ * Returns: (transfer none): the current target color state
+  */
+ ClutterColorState *
+ clutter_paint_context_get_target_color_state (ClutterPaintContext *paint_context)
+--- a/clutter/clutter/clutter-stage-view.c
++++ b/clutter/clutter/clutter-stage-view.c
+@@ -78,6 +78,7 @@
+   ClutterColorState *output_color_state;
+ 
+   guint ensure_offscreen_idle_id;
++  ClutterEncodingRequiredFormat offscreen_required_format;
+   CoglOffscreen *offscreen;
+   CoglPipeline *offscreen_pipeline;
+ 
+@@ -233,6 +234,7 @@
+     g_error ("Failed to allocate back buffer texture: %s", local_error->message);
+ 
+   g_set_object (&priv->offscreen, offscreen);
++  priv->offscreen_required_format = required_format;
+ }
+ 
+ static void
+@@ -287,6 +289,40 @@
+   return G_SOURCE_REMOVE;
+ }
+ 
++/* Color uniforms can change without changing the render target allocation. */
++static gboolean
++stage_view_offscreen_is_compatible (ClutterStageView *view)
++{
++  ClutterStageViewPrivate *priv =
++    clutter_stage_view_get_instance_private (view);
++  ClutterEncodingRequiredFormat required_format;
++  CoglFramebuffer *offscreen;
++  int width, height;
++
++  if (!priv->offscreen)
++    return FALSE;
++
++  offscreen = COGL_FRAMEBUFFER (priv->offscreen);
++  required_format = clutter_color_state_required_format (priv->color_state);
++  if (required_format != priv->offscreen_required_format)
++    return FALSE;
++  if (required_format <= CLUTTER_ENCODING_REQUIRED_FORMAT_UINT8 &&
++      cogl_framebuffer_get_internal_format (offscreen) !=
++      cogl_framebuffer_get_internal_format (priv->framebuffer))
++    return FALSE;
++
++  width = cogl_framebuffer_get_width (priv->framebuffer);
++  height = cogl_framebuffer_get_height (priv->framebuffer);
++  if (mtk_monitor_transform_is_rotated (priv->transform))
++    {
++      int tmp = width;
++      width = height;
++      height = tmp;
++    }
++  return cogl_framebuffer_get_width (offscreen) == width &&
++         cogl_framebuffer_get_height (offscreen) == height;
++}
++
+ static void
+ clutter_stage_view_invalidate_offscreen (ClutterStageView *view)
+ {
+@@ -313,7 +349,8 @@
+     }
+ 
+   g_clear_object (&priv->offscreen_pipeline);
+-  g_clear_object (&priv->offscreen);
++  if (!stage_view_offscreen_is_compatible (view))
++    g_clear_object (&priv->offscreen);
+ 
+   if (priv->ensure_offscreen_idle_id != 0)
+     return;
+--- a/data/dbus-interfaces/org.gnome.Mutter.DisplayConfig.xml
++++ b/data/dbus-interfaces/org.gnome.Mutter.DisplayConfig.xml
+@@ -343,6 +343,17 @@
+ 	changes.
+ 	The client should then call GetResources() to read the new layout.
+     -->
++    <!-- Read-only desktop resampling context. No pointer coordinates exposed.
++         Captured includes active client pointer locks and confinement. -->
++    <method name="GetPointerContext">
++      <arg name="refresh_rate" direction="out" type="d" />
++      <arg name="captured" direction="out" type="b" />
++    </method>
++    <signal name="PointerContextChanged">
++      <arg name="refresh_rate" type="d" />
++      <arg name="captured" type="b" />
++    </signal>
++
+     <signal name="MonitorsChanged" />
+ 
+     <!--
+--- a/data/org.gnome.mutter.gschema.xml.in
++++ b/data/org.gnome.mutter.gschema.xml.in
+@@ -132,8 +132,47 @@
+       </description>
+     </key>
+ 
++    <key name="sdr-hdr-corrections" type="a(ssssdd)">
++      <default>[]</default>
++      <summary>Per-output SDR corrections in HDR mode</summary>
++      <description>
++        Connector, vendor, product, serial, curve exponent and saturation.
++        Neutral values are 1.0 and 1.0. Only sRGB SDR sources are corrected;
++        HDR and already-composited HDR buffers retain their original values.
++      </description>
++    </key>
++
++    <key name="sdr-hdr-color-mixer" type="a(ssssad)">
++      <default>[]</default>
++      <summary>Per-monitor six-band SDR appearance mixer for HDR output</summary>
++      <description>Connector, vendor, product, serial and exactly eighteen doubles.
++      Red, yellow, green, cyan, blue and magenta each have hue (-30..30 degrees),
++      saturation (0..2) and brightness (-1..1 stops). Neutral bands are 0,1,0.
++      Applies only to eligible SDR sources in HDR mode, preserving native HDR.</description>
++    </key>
++    <key name="sdr-hdr-grading" type="a(ssssad)">
++      <default>[]</default>
++      <summary>Per-output SDR appearance profiles in HDR mode</summary>
++      <description>
++        Connector, vendor, product, serial and ten numeric values: exposure,
++        contrast, gamma, saturation, shadows, red/green/blue gains, SDR white
++        in nits and hue in degrees. Matching profiles override the older
++        sdr-hdr-corrections pair. Native HDR content is never graded.
++      </description>
++    </key>
++
+     <child name="keybindings" schema="org.gnome.mutter.keybindings"/>
+ 
++    <key name="sdr-hdr-brightness-curves" type="a(ssssad)">
++      <default>[]</default>
++      <summary>Per-monitor SDR reference-white brightness curves in HDR</summary>
++      <description>Connector, vendor, product and serial followed by five
++      nondecreasing finite reference-white values (1..1000 nits) at GNOME slider
++      percentages 0,25,50,75,100. Linear interpolation controls eligible SDR only;
++      native HDR keeps its nominal mapping. Existing exposure grading still
++      applies. Empty or invalid profiles preserve ordinary brightness behavior.
++      </description>
++    </key>
+   </schema>
+   <schema id="org.gnome.mutter.keybindings" path="/org/gnome/mutter/keybindings/">
+ 
+@@ -162,5 +201,15 @@
+       <summary>Cancel any active input capture session</summary>
+     </key>
+ 
++    <key name="sdr-hdr-brightness-curves" type="a(ssssad)">
++      <default>[]</default>
++      <summary>Per-monitor SDR reference-white brightness curves in HDR</summary>
++      <description>Connector, vendor, product and serial followed by five
++      nondecreasing finite reference-white values (1..1000 nits) at GNOME slider
++      percentages 0,25,50,75,100. Linear interpolation controls eligible SDR only;
++      native HDR keeps its nominal mapping. Existing exposure grading still
++      applies. Empty or invalid profiles preserve ordinary brightness behavior.
++      </description>
++    </key>
+   </schema>
+ </schemalist>
+--- a/src/backends/meta-backend-private.h
++++ b/src/backends/meta-backend-private.h
+@@ -177,6 +177,8 @@
+ void meta_backend_set_client_pointer_constraint (MetaBackend *backend,
+                                                  MetaPointerConstraint *constraint);
+ 
++gboolean meta_backend_is_pointer_constrained (MetaBackend *backend);
++
+ void meta_backend_monitors_changed (MetaBackend *backend);
+ 
+ gboolean meta_backend_is_stage_views_scaled (MetaBackend *backend);
+--- a/src/backends/meta-backend.c
++++ b/src/backends/meta-backend.c
+@@ -110,6 +110,7 @@
+   KEYMAP_CHANGED,
+   KEYMAP_LAYOUT_GROUP_CHANGED,
+   LAST_DEVICE_CHANGED,
++  POINTER_CONSTRAINT_CHANGED,
+   LID_IS_CLOSED_CHANGED,
+   GPU_ADDED,
+   PREPARE_SHUTDOWN,
+@@ -830,6 +831,11 @@
+                          G_PARAM_READABLE |
+                          G_PARAM_STATIC_STRINGS);
+   g_object_class_install_properties (object_class, N_PROPS, obj_props);
++
++  signals[POINTER_CONSTRAINT_CHANGED] =
++    g_signal_new ("pointer-constraint-changed",
++                  G_TYPE_FROM_CLASS (object_class), G_SIGNAL_RUN_LAST,
++                  0, NULL, NULL, NULL, G_TYPE_NONE, 0);
+ 
+   signals[KEYMAP_CHANGED] =
+     g_signal_new ("keymap-changed",
+@@ -1833,8 +1839,20 @@
+ {
+   MetaBackendPrivate *priv = meta_backend_get_instance_private (backend);
+ 
++  gboolean changed = !!priv->client_pointer_constraint != !!constraint;
++
+   META_BACKEND_GET_CLASS (backend)->set_pointer_constraint (backend, constraint);
+   g_set_object (&priv->client_pointer_constraint, constraint);
++  if (changed)
++    g_signal_emit (backend, signals[POINTER_CONSTRAINT_CHANGED], 0);
++}
++
++gboolean
++meta_backend_is_pointer_constrained (MetaBackend *backend)
++{
++  MetaBackendPrivate *priv = meta_backend_get_instance_private (backend);
++
++  return priv->client_pointer_constraint != NULL;
+ }
+ 
+ ClutterContext *
+--- a/src/backends/meta-color-device.c
++++ b/src/backends/meta-color-device.c
+@@ -23,6 +23,8 @@
+ #include "backends/meta-color-device.h"
+ 
+ #include <colord.h>
++#include <math.h>
++#include "backends/meta-sdr-brightness-curve.h"
+ 
+ #include "backends/meta-backend-private.h"
+ #include "backends/meta-color-device.h"
+@@ -86,6 +88,7 @@
+   gboolean has_white_point;
+ 
+   float reference_luminance_factor;
++  GSettings *sdr_correction_settings;
+ 
+   gboolean is_calibrating;
+ };
+@@ -326,6 +329,7 @@
+   g_clear_object (&color_device->cd_device);
+   g_clear_object (&color_device->monitor);
+   g_clear_object (&color_device->color_state);
++  g_clear_object (&color_device->sdr_correction_settings);
+ 
+   G_OBJECT_CLASS (meta_color_device_parent_class)->dispose (object);
+ }
+@@ -742,6 +746,36 @@
+   g_assert_not_reached ();
+ }
+ 
++/* Five reference-white knots at GNOME slider percentages 0/25/50/75/100.
++ * Ref-white backlights expose raw 10..210, not a percentage itself. */
++static double
++get_sdr_curve_white (MetaColorDevice *device)
++{
++  const MetaMonitorSpec *spec = meta_monitor_get_spec (device->monitor);
++  g_autoptr (GVariant) profiles =
++    g_settings_get_value (device->sdr_correction_settings, "sdr-hdr-brightness-curves");
++
++  for (gsize i = 0; i < g_variant_n_children (profiles); i++)
++    {
++      g_autoptr (GVariant) entry = g_variant_get_child_value (profiles, i);
++      g_autoptr (GVariant) values = NULL;
++      const char *connector, *vendor, *product, *serial;
++      const double *data;
++      gsize count;
++      double white;
++      g_variant_get (entry, "(&s&s&s&s@ad)", &connector, &vendor, &product, &serial, &values);
++      if (g_strcmp0 (connector, spec->connector) != 0 ||
++          g_strcmp0 (vendor, spec->vendor) != 0 ||
++          g_strcmp0 (product, spec->product) != 0 ||
++          g_strcmp0 (serial, spec->serial) != 0)
++        continue;
++      data = g_variant_get_fixed_array (values, &count, sizeof (double));
++      white = meta_sdr_curve_white (data, count, device->reference_luminance_factor);
++      if (white > 0) return white;
++    }
++  return 0;
++}
++
+ static UpdateResult
+ update_color_state (MetaColorDevice *color_device)
+ {
+@@ -756,6 +790,7 @@
+   ClutterEOTF eotf;
+   ClutterLuminance luminance;
+   UpdateResult result = 0;
++  double sdr_curve_white = 0;
+ 
+   get_color_metadata_from_monitor (monitor, &colorimetry, &eotf);
+ 
+@@ -768,12 +803,109 @@
+     }
+ 
+   luminance = *clutter_eotf_get_default_luminance (eotf);
+-  luminance.ref = luminance.ref * color_device->reference_luminance_factor;
++  if (meta_monitor_get_color_mode (monitor) == META_COLOR_MODE_BT2100 &&
++      color_device->sdr_correction_settings)
++    sdr_curve_white = get_sdr_curve_white (color_device);
++  /* An enabled curve moves only SDR; keep native HDR at its nominal mapping. */
++  if (sdr_curve_white == 0)
++    luminance.ref *= color_device->reference_luminance_factor;
+ 
+   color_state = clutter_color_state_params_new_from_primitives (clutter_context,
+                                                                 colorimetry,
+                                                                 eotf,
+                                                                 luminance);
++
++  if (meta_monitor_get_color_mode (monitor) == META_COLOR_MODE_BT2100 &&
++      color_device->sdr_correction_settings)
++    {
++      const MetaMonitorSpec *spec = meta_monitor_get_spec (monitor);
++      g_autoptr (GVariant) profiles =
++        g_settings_get_value (color_device->sdr_correction_settings, "sdr-hdr-corrections");
++      GVariantIter iter;
++      const char *connector, *vendor, *product, *serial;
++      double gamma, saturation;
++      g_variant_iter_init (&iter, profiles);
++      while (g_variant_iter_loop (&iter, "(&s&s&s&sdd)", &connector, &vendor,
++                                   &product, &serial, &gamma, &saturation))
++        if (g_strcmp0 (connector, spec->connector) == 0 &&
++            g_strcmp0 (vendor, spec->vendor) == 0 &&
++            g_strcmp0 (product, spec->product) == 0 &&
++            g_strcmp0 (serial, spec->serial) == 0 &&
++            isfinite (gamma) && gamma >= 0.5 && gamma <= 2.0 &&
++            isfinite (saturation) && saturation >= 0.0 && saturation <= 2.0)
++          {
++            clutter_color_state_params_set_sdr_correction (color_state, gamma, saturation);
++            break;
++          }
++
++      g_autoptr (GVariant) grading =
++        g_settings_get_value (color_device->sdr_correction_settings, "sdr-hdr-grading");
++      for (gsize i = 0; i < g_variant_n_children (grading); i++)
++        {
++          g_autoptr (GVariant) entry = g_variant_get_child_value (grading, i);
++          g_autoptr (GVariant) values = NULL;
++          const double *data;
++          gsize count;
++          float profile[10];
++          static const double lower[10] = { -2, .5, .5, 0, -.2, .5, .5, .5, 80, -45 };
++          static const double upper[10] = { 2, 2, 2, 2, .2, 1.5, 1.5, 1.5, 400, 45 };
++          gboolean valid = TRUE;
++
++          g_variant_get (entry, "(&s&s&s&s@ad)", &connector, &vendor, &product, &serial, &values);
++          if (g_strcmp0 (connector, spec->connector) != 0 ||
++              g_strcmp0 (vendor, spec->vendor) != 0 ||
++              g_strcmp0 (product, spec->product) != 0 ||
++              g_strcmp0 (serial, spec->serial) != 0)
++            continue;
++          data = g_variant_get_fixed_array (values, &count, sizeof (double));
++          if (count != 10)
++            continue;
++          for (int j = 0; j < 10; j++)
++            {
++              valid &= isfinite (data[j]) && data[j] >= lower[j] && data[j] <= upper[j];
++              profile[j] = (float) data[j];
++            }
++          if (valid)
++            {
++              clutter_color_state_params_set_sdr_grading (color_state, profile);
++              break;
++            }
++        }
++      g_autoptr (GVariant) mixer =
++        g_settings_get_value (color_device->sdr_correction_settings, "sdr-hdr-color-mixer");
++      for (gsize i = 0; i < g_variant_n_children (mixer); i++)
++        {
++          g_autoptr (GVariant) entry = g_variant_get_child_value (mixer, i);
++          g_autoptr (GVariant) values = NULL;
++          const double *data;
++          gsize count;
++          float profile[18];
++          const double lower[3] = { -30, 0, -1 };
++          const double upper[3] = { 30, 2, 1 };
++          gboolean valid = TRUE;
++          g_variant_get (entry, "(&s&s&s&s@ad)", &connector, &vendor, &product, &serial, &values);
++          if (g_strcmp0 (connector, spec->connector) != 0 ||
++              g_strcmp0 (vendor, spec->vendor) != 0 ||
++              g_strcmp0 (product, spec->product) != 0 ||
++              g_strcmp0 (serial, spec->serial) != 0)
++            continue;
++          data = g_variant_get_fixed_array (values, &count, sizeof (double));
++          if (count != 18) continue;
++          for (int j = 0; j < 18; j++)
++            {
++              valid &= isfinite (data[j]) && data[j] >= lower[j % 3] && data[j] <= upper[j % 3];
++              profile[j] = (float) data[j];
++            }
++          if (valid)
++            {
++              clutter_color_state_params_set_sdr_mixer (color_state, profile);
++              break;
++            }
++        }
++
++      if (sdr_curve_white > 0)
++        clutter_color_state_params_set_sdr_white (color_state, sdr_curve_white);
++    }
+ 
+   if (!color_device->color_state ||
+       !clutter_color_state_equals (color_device->color_state, color_state))
+@@ -801,6 +933,23 @@
+   color_device->color_manager = color_manager;
+   color_device->reference_luminance_factor = 1.0;
+ 
++  color_device->sdr_correction_settings = g_settings_new ("org.gnome.mutter");
++  g_signal_connect_object (color_device->sdr_correction_settings,
++                           "changed::sdr-hdr-corrections",
++                           G_CALLBACK (meta_color_device_update), color_device,
++                           G_CONNECT_SWAPPED);
++  g_signal_connect_object (color_device->sdr_correction_settings,
++                           "changed::sdr-hdr-grading",
++                           G_CALLBACK (meta_color_device_update), color_device,
++                           G_CONNECT_SWAPPED);
++  g_signal_connect_object (color_device->sdr_correction_settings,
++                           "changed::sdr-hdr-color-mixer",
++                           G_CALLBACK (meta_color_device_update), color_device,
++                           G_CONNECT_SWAPPED);
++  g_signal_connect_object (color_device->sdr_correction_settings,
++                           "changed::sdr-hdr-brightness-curves",
++                           G_CALLBACK (meta_color_device_update), color_device,
++                           G_CONNECT_SWAPPED);
+   update_color_state (color_device);
+ 
+   if (meta_monitor_is_virtual (monitor))
+@@ -1589,6 +1738,7 @@
+ {
+   MetaMonitor *monitor = color_device->monitor;
+   UpdateResult result = 0;
++  double sdr_curve_white = 0;
+ 
+   if (!meta_monitor_is_active (monitor))
+     return;
+--- a/src/backends/meta-monitor-manager-private.h
++++ b/src/backends/meta-monitor-manager-private.h
+@@ -145,6 +145,10 @@
+ 
+   GList *logical_monitors;
+   MetaLogicalMonitor *primary_logical_monitor;
++
++  double pointer_context_refresh;
++  gboolean pointer_context_captured;
++  gboolean pointer_context_known;
+ 
+   guint dbus_name_id;
+   guint restore_config_id;
+--- a/src/backends/meta-monitor-manager.c
++++ b/src/backends/meta-monitor-manager.c
+@@ -49,6 +49,7 @@
+ #include "backends/meta-backend-private.h"
+ #include "backends/meta-color-manager-private.h"
+ #include "backends/meta-crtc.h"
++#include "meta/meta-cursor-tracker.h"
+ #include "backends/meta-logical-monitor-private.h"
+ #include "backends/meta-monitor-private.h"
+ #include "backends/meta-monitor-config-manager.h"
+@@ -3449,9 +3450,76 @@
+   return G_DBUS_METHOD_INVOCATION_HANDLED;
+ }
+ 
++/* Report the slowest physical output in a mirrored logical monitor. */
++static void
++get_pointer_context (MetaMonitorManager *manager,
++                     double             *refresh,
++                     gboolean           *captured)
++{
++  MetaLogicalMonitor *logical;
++  GList *l;
++
++  *refresh = 0.0;
++  *captured = meta_backend_is_pointer_constrained (manager->backend);
++  logical = meta_backend_get_current_logical_monitor (manager->backend);
++  if (!logical)
++    return;
++
++  for (l = logical->monitors; l; l = l->next)
++    {
++      MetaMonitorMode *mode = meta_monitor_get_current_mode (l->data);
++      double rate;
++
++      if (!mode)
++        {
++          *refresh = 0.0;
++          return;
++        }
++      rate = meta_monitor_mode_get_refresh_rate (mode);
++      *refresh = *refresh == 0.0 ? rate : MIN (*refresh, rate);
++    }
++}
++
++static void
++pointer_context_changed (GObject            *source,
++                         MetaMonitorManager *manager)
++{
++  double refresh;
++  gboolean captured;
++
++  get_pointer_context (manager, &refresh, &captured);
++  if (manager->pointer_context_known &&
++      fabs (refresh - manager->pointer_context_refresh) < 0.01 &&
++      captured == manager->pointer_context_captured)
++    return;
++
++  manager->pointer_context_known = TRUE;
++  manager->pointer_context_refresh = refresh;
++  manager->pointer_context_captured = captured;
++  meta_dbus_display_config_emit_pointer_context_changed (manager->display_config,
++                                                         refresh, captured);
++}
++
++static gboolean
++meta_monitor_manager_handle_get_pointer_context (MetaDBusDisplayConfig  *skeleton,
++                                                 GDBusMethodInvocation *invocation,
++                                                 MetaMonitorManager    *manager)
++{
++  double refresh;
++  gboolean captured;
++
++  get_pointer_context (manager, &refresh, &captured);
++  meta_dbus_display_config_complete_get_pointer_context (skeleton, invocation,
++                                                         refresh, captured);
++  return G_DBUS_METHOD_INVOCATION_HANDLED;
++}
++
+ static void
+ monitor_manager_setup_dbus_config_handlers (MetaMonitorManager *manager)
+ {
++  g_signal_connect_object (manager->display_config, "handle-get-pointer-context",
++                           G_CALLBACK (meta_monitor_manager_handle_get_pointer_context),
++                           manager, G_CONNECT_DEFAULT);
+   g_signal_connect_object (manager->display_config, "handle-get-resources",
+                            G_CALLBACK (meta_monitor_manager_handle_get_resources),
+                            manager, G_CONNECT_DEFAULT);
+@@ -3485,6 +3553,12 @@
+ {
+   MetaMonitorManager *manager = user_data;
+ 
++  g_signal_connect_object (manager->backend, "pointer-constraint-changed",
++                           G_CALLBACK (pointer_context_changed), manager, 0);
++  g_signal_connect_object (meta_backend_get_cursor_tracker (manager->backend),
++                           "position-invalidated",
++                           G_CALLBACK (pointer_context_changed), manager, 0);
++
+   g_dbus_interface_skeleton_export (G_DBUS_INTERFACE_SKELETON (manager->display_config),
+                                     connection,
+                                     "/org/gnome/Mutter/DisplayConfig",
+--- /dev/null
++++ b/src/backends/meta-sdr-brightness-curve.h
+@@ -0,0 +1,18 @@
++/* Optional SDR reference-white interpolation; zero means invalid/disabled. */
++#pragma once
++#include <math.h>
++#include <stddef.h>
++
++static inline double
++meta_sdr_curve_white (const double *points, size_t count, double factor)
++{
++  double position;
++  int segment;
++  if (count != 5 || !isfinite (factor)) return 0;
++  for (size_t i = 0; i < count; i++)
++    if (!isfinite (points[i]) || points[i] < 1 || points[i] > 1000 ||
++        (i && points[i] < points[i - 1])) return 0;
++  position = fmin (4, fmax (0, (factor - .1) * 2));
++  segment = (int) fmin (3, position);
++  return points[segment] + (points[segment + 1] - points[segment]) * (position - segment);
++}
